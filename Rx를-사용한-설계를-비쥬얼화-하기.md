@@ -501,5 +501,413 @@ final class Hoge {
 
 Swift의 경우 메서드의 변환 방법으로서는 튜플로 하는것이 자연스럽고 좋아 보입니다.
 
+# 유닛테스트가 가능하도록 하자
 
+일단 Object지향 다형성을 이용하여 대상 클래스가 사용하는 다른 클래스의 Mock up을 제공해야 하는데
+그러기 위해서는 우선 override가 가능하도록 해야합니다.
 
+앞의 예에서는 먼저 Class의 final을 제거해야 합니다. 또한 상수는 override를 할 수 없기 때문에 getter를 준비해야 합니다.
+Swift라면 computed property사용하는 것이 좋겠습니다.
+
+하지만 상속시키는 것도 모의 클래스를 만드는 것도 사실 귀찮지 않습니까?
+그러면 이런 방법은 어떨까요?
+
+```swift
+import RxSwift
+
+final class Board {
+  static let initialVoltage = 0.0
+
+  let voltage: Observable<Double>
+
+  let start: AnyObserver<Void>
+  let stop: AnyObserver<Void>
+
+  // ...
+
+#if TEST
+  init(voltage: Observable<Double>, start: AnyObserver<Void>, stop: AnyObserver<Void>) {
+    self.voltage = voltage
+    self.start = start
+    self.stop = stop
+  }
+#endif
+}
+```
+
+이런 식으로 테스트 생성자를 제공합니다.
+모든 인풋 (Observer)과 아웃풋 (Observable)을 외부에서 설정할 수 있습니다.
+위의 예에서는 테스트 때만 컴파일 옵션에 TEST가 설정된다고 가정해 보았습니다.
+
+테스트 할 때 이에 Subject를 건네 주면 아웃풋에 이벤트를 발생시킬 수도 있고
+인풋에 발생한 이벤트를 모니터링 할 수도 있게 됩니다.
+
+```swift
+import XCTest
+import RxSwift
+
+class ThermometerTests: XCTestCase {
+  let voltage = Variable(Board.initialVoltage)
+  let start = PublishSubject<Void>()
+  let stop = PublishSubject<Void>()
+
+  lazy var boardMock: Board = { [unowned self] in
+    return Board(voltage: self.voltage.asObservable(),
+                 start: self.start.asObserver(), stop: self.stop.asObserver())
+  }()
+
+  var target: Thermometer!
+
+  override func setUp() {
+    super.setUp()
+    voltage.value = Board.initialVoltage
+    target = Thermometer(board: boardMock)
+  }
+
+  func testInitialRunningIsFalse() {
+    var initialRunning = true
+    target.running.subscribeNext {
+      initialRunning = $0
+    }.dispose()
+
+    XCTAssertFalse(initialRunning)
+  }
+
+  func testStartWhenRunningTurnsIntoTrue() {
+    var count = 0
+    let disposable = start.subscribeNext {
+      count += 1
+    }
+    target.toggleRunning.onNext(())
+    disposable.dispose()
+
+    XCTAssert(count == 1)
+  }
+
+  func testNotStartWhenRunningTurnsIntoFalse() {
+    var count = 0
+    let disposable = start.subscribeNext {
+      count += 1
+    }
+    target.toggleRunning.onNext(())
+    target.toggleRunning.onNext(())
+    disposable.dispose()
+
+    XCTAssert(count == 1)
+  }
+
+  func testRunningTurnsIntoTrue() {
+    var running = false
+    let disposable = target.running.subscribeNext {
+      running = $0
+    }
+    target.toggleRunning.onNext(())
+    disposable.dispose()
+
+    XCTAssertTrue(running)
+  }
+
+  // ...
+}
+```
+
+# 외부와의 데이터통신을 비동기화 처리하기
+
+Board의 구현은 생략하고 있습니다 만, 여기는 USB 등의 외부 포트를 통해 통신을 할 것입니다.
+이럴 경우엔 비동기 통신을 하는 것이 좋습니다. 좀 더 스마트폰 어플같은 느낌으로 인터넷을 통해 원격으로 온도측정한다고 생각해봅시다.
+
+![](https://camo.qiitausercontent.com/9076bcb178952b116953e7cfe4eacacc3ff02941/68747470733a2f2f71696974612d696d6167652d73746f72652e73332e616d617a6f6e6177732e636f6d2f302f35333830352f61643361383938312d363963372d393630632d396439642d6463613531303839383732312e706e67)
+
+Board 안에 Server class를 구현해도 좋습니다만, 아예 Board를 Server로 재구현 해봅시다.
+비동기 처리는 Observable로 처리하고자 합니다.
+
+```swift
+import RxSwift
+
+final class Server {
+  private let startUrl: NSURL
+  private let stopUrl: NSURL
+  private let voltageUrl: NSURL
+
+  func start() -> Observable<Void> {
+    return sendCommandToUrl(startUrl)
+  }
+
+  func stop() -> Observable<Void> {
+    return sendCommandToUrl(stopUrl)
+  }
+
+  func getVoltage() -> Observable<Double> {
+    return fetchJsonFromUrl(voltageUrl)
+      .map(getVoltageFromJson)
+  }
+
+  init(baseUrl: String) {
+    startUrl = NSURL(string: baseUrl + "start")!
+    stopUrl = NSURL(string: baseUrl + "stop")!
+    voltageUrl = NSURL(string: baseUrl + "voltage")!
+  }
+}
+
+// ...
+```
+
+이런 식으로 비동기 처리를 할 Observable을 반환합니다. Thermometer는 이러한 비동기 처리를 수행하도록 수정합니다.
+비동기 실행이 완료 될 때까지 버튼을 비활성화 할 수 있도록 starting, stopping property을 마련해 둡시다.
+또한 버튼 타이틀은 서버 통신이 성공한 시점에서 변경 될 수 있도록 합시다.
+
+```swift
+final class Thermometer {
+  private let startingVar = Variable(false)
+  private let stoppingVar = Variable(false)
+
+  // ...
+  let starting: Observable<Bool>
+  let stopping: Observable<Bool>
+
+  init(server: Server) {
+    starting = startingVar.asObservable()
+    stopping = stoppingVar.asObservable()
+    // ...
+
+    toggleRunningSubject
+      .withLatestFrom(running) { _, running in !running }
+      .flatMapFirst { [startingVar, stoppingVar] newRunning -> Observable<Void> in
+        let processing = newRunning ? startingVar : stoppingVar
+        let function = newRunning ? server.start : server.stop
+        return Observable.using({ () -> AnonymousDisposable in
+            processing.value = true
+            return AnonymousDisposable { processing.value = false }
+          }, observableFactory: { _ in
+            function()
+          })
+      }
+      .subscribeNext { [runningVar] _ in
+        let previousRunning = runningVar.value
+        runningVar.value = !previousRunning
+      }
+      .addDisposableTo(disposeBag)
+
+    // running = true の間は voltage を一定間隔で取得する
+    // （実装は後で説明）
+  }
+}
+```
+
+toggleRunning 이벤트가 오면 Server의 start가 stop를 호출합니다.
+그때에 using을 사용하여 처리가 완료 될 때까지 starting / stopping을 true로 설정해야 합니다.
+처리 중에 버튼을 눌러도 무시하도록 flatMapFirst를 사용하여 비동기 처리를 수행하고 있습니다.
+staring / stopping 중 하나가 true일때 버튼을 disable로 한다면 일어날 수 없지만,
+여기에서 UI 구현을 하고 있지는 않기 때문에 넘어가겠습니다.
+
+온도값을 가져오는 부분은 아래와 같습니다.
+
+```swift
+ static private let interval = 30.0
+  private let intervalScheduler = ConcurrentDispatchQueueScheduler(globalConcurrentQueueQOS: .Default)
+  // ...
+
+  init(server: Server) {
+    // ...
+
+    temprature = Observable<Int>.interval(Thermometer.interval, scheduler: intervalScheduler)
+      .withLatestFrom(running)
+      .filter { running in running == true }
+      .flatMapFirst { _ in server.getVoltage() }
+      .map(convertToTemprature)
+      .catchError { _ in Observable.empty() }
+      .shareReplayLatestWhileConnected()
+  }
+```
+
+temprature값의 변화가 일어나면 작업이 시작됩니다.
+수많은 온도의 변화가 일어나더라도 실제로는 한개의 작업씩 진행을 시킵니다.
+interval에서 일정한 간격으로 이벤트를 발생시켜 그 때 running이 true이면 서버에서 전압을 가져옵니다.
+flatMapFirst를 사용하고 있기 때문에 이전 처리에 시간이 걸리는 경우는 다음 요청은 발행되지 않습니다.
+그리고 얻은 전압을 온도로 변환합니다.
+
+오류 처리는 단순히 Observable.empty()를 돌려주는 것으로 무마하고 있습니다.
+
+이번에는 Server가 Observable을 반환하는 메서드를 제공하도록 했지만,
+지금까지대로 Observable / Observer에서 교환하도록 놓고 내부에서 Observable을 생성하고 실행하도록 하는 디자인도 생각해 볼 수 있습니다.
+즉, 비동기 처리 Observable을 실행하는 주체를 Thermometer와 Server 둘중에 무엇으로 할 것인가 입니다.
+
+# 왜 입력을 Observer로 하는가?
+
+RxSwfit의 RxExample에 보면 login화면 샘플이 있습니다. 이건 MVVM 패턴으로 되어 있으며, ViewController 가 ViewModel12에게 event를 통지하는데 있어 Observable을 전달하는 방법이 적혀있습니다.
+
+이 문서에서는 Observable을 전달하는 방법이 아니라 Observer에 접속하는 방법으로 설명하겠습니다. 왜 그러냐면 Presenter Object의 파기와 구독해제 타이밍을 생각해보면 아실겁니다.
+
+이 문서의 예를 보면 화면전환이 있습니다만 화면전환시 ViewController는 필요가 없을 시 파기되고 Presenter도 ViewController와 같이 파기 되버립니다.
+
+아까의 예에서 Presenter가 Thermometer의 Observable을 전달하도록 했을 경우, subscribe 하는 것은 Thermometer가 되며 Presenter가 파기될 시, 해당 subscribe를 해제 하지 않으면 Observable이 파기되지 못합니다.
+
+```swift
+final class ViewController: UIViewController {
+  // ...
+
+  override func viewDidLoad() {
+    // ...
+
+    presenter.buttonTap = startStopButton.rx_tap
+  }
+}
+```
+
+```swift
+final class Presenter {
+  var buttonTap: Observable<Void>? {
+    set {
+      thermometer.toggleTap = newValue
+    }
+  }
+
+  // ...
+```
+
+위 코드에서 thermometer.toggleTap 에게 전달되고 있는 것은 결국 startStopButton.rx.tap 이기에,
+Thermometer가 toggleTap에게 건내주었던 Observable 의 구독을 헤제하지 않으면 startStopButton.rx_tap은 해제되지 못합니다.
+
+「Observer Pattern에서 시작하는 RxSwfit입문」 에서 Variable은 자신이 release될때 onCompleted를 호출한다고 설명하였습니다.
+구독해제하는 방법중 하나는, 이런식으로 onCompleted를 호출하는 것입니다.실제로 rx_tap은 button이 release될때 onCompleted를 호출하도록 되어 있습니다.
+하지만 모든 Observable이 저런식으로 되어 있을 것이라고 말할 수 있을까요?
+
+그리고 object 생성시 constructor에서 Observable을 전달 할 수 있다면 괜찮은데,
+그렇지 못할땐 설정하기 전까지 nil인 것도 맘에 안듭니다.
+
+RxExample에서는 ViewController와 ViewModel의 lifecycle이 같기 때문에 문제가 되지 않습니다.
+lifecycle이 다른 class와 Observer 입력을 받은 경우 일때가 구독해제의 관리나 이해하는데에도 더 쉽습니다.
+
+다만 Observer로 받는 경우의 단점은 그 실체가 되는 Subject를 준비해둬야 한다는 점입니다.
+그렇다 한들 매번...
+
+class간의 lifecycle이 일치하는가?
+Object 해제시 소속된 Observable이 onCompleted를 호출하는가?
+
+...중에서 뭘로 할까 생각하는거보다, 전부 하나의 구조로써 작동하는 편이 생각할 꺼리도 줄고 좋지 않습니까?
+
+# 마치며
+
+rx를 이용한 reactive programming 어플 설계에 대하여 date flow programming 를 활용하여 한번 시각화 해봤습니다.
+
+또한 기존의 object지향의 class 분할을 이용하고 그것을 rx에 대응하도록 변환하는 방법도 알아보았습니다.
+
+그리고 그것을 실제로 코드로 작성해보았습니다.
+
+class 분할에 대해선 기존의 object 지향설계의 방법을 사용하는것이 가능했습니다만,class의 내부기능에 대해선 적용이 쉽지 않았습니다.
+다음에는 object 지향적인 method의 기능이 rx의 operator와 어떤식으로 대응되고 있는지를 예를 들어 설명해보고자 합니다.
+
+다음글「オブジェクト指向プログラミングからリアクティブプログラミングへ、そして関数型プログラミングとの関係」 으로 GO!
+
+# 주석
+
+1. 이것이 이 문서 내용의 상위 개념이며,이 문서는 그 예입니다. 이런 고차원적인 생각은 중요하다고 생각하며 보다 응용 범위도 넓습니다.
+
+2. iOS 및 Android 개발이 가능한 그래픽 언어를 만들면 수요가 있을 것이다?
+컴파일러 부분은 RxSwift과 RxJava를 사용한 코드로 변환하면 비교적 쉽게 달성 할 수 있을 것입니다. IDE 만드는 것이 힘들겠지만...
+
+3. 일반적으로 마이크로 컨트롤러 보드를 통해 온도로 변환하도록 하겠지만 설명상으로 보자면 PC에서 map하는 것이라고 볼 수 있겠습니다.
+
+4. UML 작성과 다르더라도 귀엽게 봐줍시다. Swift에 익숙하지 않은 사람들을 위해 설명하면 0이 흘러 나오는 개별 데이터를 나타냅니다.
+결합 운영자 인 withLatestFrom는 입력 데이터가 2 개 있고, 두 번째 (여기선 running)값은 1입니다.
+
+5. buttonTap 가 아니라 startStopButtonTap, labelText 가 아니라 tempratureLabelText 입니다만,
+글씨가 너무 길어져 줄여 표현하였습니다.
+
+6. iOS는 GCD가 있어서 스레드에서 작동에 대한 관리가 필요없기 때문에 Android보다 훨씬 편합니다.
+하지만 병렬 처리에 오버 헤드가 있고, 많이 쪼갤시 성능이 떨어져버리는 것은 똑같습니다.
+
+7. 적은양의 처리를 잘개 쪼개서 병렬처리를 하더라도 성능이 떨어지지 않도록 하면 되잖아라는 발상에서 나온것이 Erlang 입니다.
+OS의 프로세스와는 다른 초경량 프로세스를 관리하는 방법을 VM에 제공하고 있으며, 병렬처리가 가능한 작업을 아주 작은 단위의 프로세스로 나눌 수 있습니다.
+프로세스 간에 메모리 공유는 할 수 없으므로 서로가 메시지 통신을 하게끔 하는 구조입니다.
+Erlang은 오래된 언어에서 보였던 문법적 버릇이 너무 많기 때문에 그것을 Ruby 느낌이 나도록 한 것이 최근에 뜨고있는 Elixir입니다.
+
+8. iOS던 Android던 뷰의 변경은 메인 스레드에서만 가능합니다만
+Presenter는 어느 스레드에서 이벤트가 진행되는 것인지에 대해선 관여하지 않게끔 되어 있습니다.
+
+9. 메소드를 호출할때 마다 객체를 생성하는 것이기 때문에 성능 저하가 우려됩니다.
+
+10. 테스트 대상의 Build Settings / Swift Compiler - Custom Flags / Other Swift Flags에 -DTEST을 추가합니다.
+
+11. 설명을 한번 해보겠습니다. 사실 running과 함께 status라는 하나의 속성에 해 버리는 것이 간단하게 될까..라며
+enum에서 Stop / Starting / Run / Stopping의 4 가지 상태를 표기하도록 하였습니다.
+
+12. ViewModel은 Presenter와 같은 역할.
+
+13. 이것은 Swift 소멸자가 있기 때문이라는 것도 큽니다.
+가비지 컬렉터가 있는 언어는 구독해제 타이밍 관리가 어려워집니다.
+finalize를 사용해선 안되겠습니다.
+Android의 경우는 Activity와 Presenter 사이에서 화면 표시/비표시 타이미때 연결/해제를 하고
+나머지는 Presenter에 포함한 단일 객체로 구독시키는 것이 편하지 않을까 생각합니다.
+단 이미지 등의 대형 object를 Presenter에서 (BehaviorSubject 등을 사용하여) cache하는 것은 지양합시다.
+
+# 추가내용
+
+「외부와의 데이터통신을 비동기화 처리하기」에서 주석으로 작성하였던、starting, stopping 을 추가하는 것 뿐만 아니라、running 까지 통합하여 status 라고 하는 하나의 property 로 묶었을 때의 코드를 생각해 보았습니다. 기존코드를 살리는 편이 좋다고 생각하여 답글로 남깁니다.
+
+일단 이 방식이 더 이해하기가 쉬운 것 같습니다. start, stop 처리중에 toggleRunning 이벤트가 발생하더라도 filter 에서 걸러지기 때문에 더 이상 flatMapFirst 가 아니라 flatMap 를 사용해도 충분해졌습니다.
+
+코드 작성 후 깨달았습니다만, start/stop 에서 에러가 발생했을시 status를 원래대로 되돌릴 수 있게끔 에러처리를 안했네요. ^^;;
+
+```swift
+enum ThermometerStatus {
+  case Stop
+  case Starting
+  case Run
+  case Stopping
+
+  func next() -> ThermometerStatus {
+    switch self {
+    case .Stop: return .Starting
+    case .Starting: return .Run
+    case .Run: return .Stopping
+    case .Stopping: return .Stop
+    }
+  }
+}
+
+final class Thermometer {
+  static private let Interval = 5.0
+  private let disposeBag = DisposeBag()
+  private let intervalScheduler = ConcurrentDispatchQueueScheduler(globalConcurrentQueueQOS: .Default)
+  private let statusVar = Variable(ThermometerStatus.Stop)
+  private let toggleRunningSubject = PublishSubject<Void>()
+
+  let status: Observable<ThermometerStatus>
+  let temprature: Observable<Double>
+
+  let toggleRunning: AnyObserver<Void>
+
+  init(server: Server) {
+    status = statusVar.asObservable()
+    toggleRunning = toggleRunningSubject.asObserver()
+
+    toggleRunningSubject
+      .withLatestFrom(status)
+      .filter { $0 == .Stop || $0 == .Run }
+      .map { $0.next() }
+      .bindTo(statusVar)
+      .addDisposableTo(disposeBag)
+
+    status
+      .filter { $0 == .Starting || $0 == .Stopping }
+      .flatMapFirst { status -> Observable<Void> in
+        if status == .Starting {
+          return server.start()
+        }
+        return server.stop()
+      }
+      .withLatestFrom(status)
+      .map { $0.next() }
+      .bindTo(statusVar)
+      .addDisposableTo(disposeBag)
+
+    temprature = Observable<Int>.interval(Thermometer.Interval, scheduler: intervalScheduler)
+      .withLatestFrom(status)
+      .filter { $0 == .Run }
+      .flatMapFirst { _ in server.getVoltage() }
+      .catchError { _ in Observable.empty() }
+      .shareReplayLatestWhileConnected()
+  }
+}
+```
